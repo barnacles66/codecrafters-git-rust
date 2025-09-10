@@ -6,6 +6,8 @@ use std::io;
 use std::io::{Read, ErrorKind};
 use std::fs::OpenOptions;
 use std::default::Default;
+use std::path::PathBuf;
+use std::fs::{FileType, DirEntry};
 
 use std::io::prelude::*;
 use flate2::Compression;
@@ -14,6 +16,10 @@ use flate2::bufread::ZlibDecoder;
 
 use sha::sha1::Sha1;
 use sha::utils::{Digest, DigestExt};
+
+use is_executable::is_executable;
+
+use std::process::{ExitCode, Command, Child};
 
 fn process_init() {
     if let Err(e) = fs::create_dir(".git") {
@@ -60,9 +66,7 @@ fn get_token(full_contents: &[u8], sep: u8) -> Option<(String, usize)> {
 }
 
 fn get_token_usize(full_contents: &[u8], sep: u8) -> Option<(usize, usize)> {
-    let Some((num, pos)) = get_token(full_contents, sep) else {
-        return None;
-    };
+    let (num, pos) = get_token(full_contents, sep)?;
 
     let num = match num.parse::<usize>() {
         Ok(n) => n,
@@ -72,7 +76,7 @@ fn get_token_usize(full_contents: &[u8], sep: u8) -> Option<(usize, usize)> {
         }
     };
 
-    return Some((num, pos));
+    Some((num, pos))
 }
 
 fn read_git_obj_header (obj_sha: &str, full_contents: &mut Vec<u8>) -> Option<(usize, String, usize)> {
@@ -109,14 +113,10 @@ fn read_git_obj_header (obj_sha: &str, full_contents: &mut Vec<u8>) -> Option<(u
     }
 
     let mut cur_pos = 0_usize;
-    let Some((obj_type, pos)) = get_token(&full_contents[cur_pos..], b' ') else {
-        return None;
-    };
+    let (obj_type, pos) = get_token(&full_contents[cur_pos..], b' ')?;
     cur_pos += pos + 1;
 
-    let Some((obj_size, pos)) = get_token_usize(&full_contents[cur_pos..], b'\0') else {
-        return None;
-    };
+    let (obj_size, pos) = get_token_usize(&full_contents[cur_pos..], b'\0')?;
     cur_pos += pos + 1;
 
     Some((cur_pos, obj_type, obj_size))
@@ -235,6 +235,82 @@ fn process_cat_file(args: Vec<String>) {
     print!("{}", blob_contents);
 }
 
+fn write_git_obj(obj_vec: &Vec<u8>) -> Option<Sha1> {
+    let mut sha1 = Sha1::default();
+    sha1.digest(&obj_vec[..]);
+
+    let hash_text = sha1.to_hex();
+    let Some((obj_dir, obj_file)) = hash_text.split_at_checked(2) else {
+        println!("Failed to get dir and file from hash text.");
+        return None;
+    };
+
+    let full_dir_path = format!(".git/objects/{obj_dir}");
+    if let Err(e) = fs::create_dir(&full_dir_path) {
+        if e.kind() != ErrorKind::AlreadyExists {
+            println!("{full_dir_path}: Failed to create dir: {e}");
+            return None;
+        }
+    }
+
+    let full_file_path = format!(".git/objects/{obj_dir}/{obj_file}");
+    let mut f = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true).open(&full_file_path) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("{full_file_path}: Failed to open file: {e}");
+            return None;
+        },
+    };
+
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+    if let Err(e) = e.write_all(obj_vec) {
+        println!("Failed to compress blob contents: {e}");
+        return None;
+    }
+
+    let compressed = match e.finish() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("Failed to compress blob contents: {e}");
+            return None;
+        }
+    };
+
+    if let Err(e) = f.write_all(&compressed[..]) {
+        println!("Failed to write compressed contents to file: {e}");
+        return None;
+    }
+
+    Some(sha1)
+}
+
+fn write_blob(file_name: &str) -> Option<Sha1> {
+    let mut f = match OpenOptions::new().read(true).open(file_name) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("{file_name}: Failed to open file: {e}");
+            return None;
+        }
+    };
+
+    let mut file_bytes = Vec::<u8>::new();
+    if let Err(e) = f.read_to_end(&mut file_bytes) {
+        println!("{file_name}: Failed to read file contents: {e}");
+        return None;
+    }
+    let file_size = file_bytes.len();
+    let header = format!("blob {file_size}\0");
+    //println!("header: {header}");
+
+    let mut blob_vec = Vec::from(header);
+    blob_vec.append(&mut file_bytes);
+
+    write_git_obj(&blob_vec)
+}
+
 fn process_hash_object(args: Vec<String>) {
     let Some(switch) = args.get(2) else {
         println!("Didn't get sub-command for cat-file cmd");
@@ -250,74 +326,11 @@ fn process_hash_object(args: Vec<String>) {
         return;
     };
 
-    let mut f = match OpenOptions::new().read(true).open(file_name) {
-        Ok(f) => f,
-        Err(e) => {
-            println!("{file_name}: Failed to open file: {e}");
-            return;
-        }
-    };
-
-    let mut file_bytes = Vec::<u8>::new();
-    if let Err(e) = f.read_to_end(&mut file_bytes) {
-        println!("{file_name}: Failed to read file contents: {e}");
-        return;
-    }
-    let file_size = file_bytes.len();
-    let header = format!("blob {file_size}\0");
-    //println!("header: {header}");
-
-    let mut blob_vec = Vec::from(header);
-    blob_vec.append(&mut file_bytes);
-
-    let mut sha1 = Sha1::default();
-    sha1.digest(&blob_vec[..]);
-
-    let hash_text = sha1.to_hex();
-    let Some((obj_dir, obj_file)) = hash_text.split_at_checked(2) else {
-        println!("Failed to get dir and file from hash text.");
+    let Some(mut blob_sha) = write_blob(file_name) else {
         return;
     };
+    println!("{}", blob_sha.to_hex());
 
-    let full_dir_path = format!(".git/objects/{obj_dir}");
-    if let Err(e) = fs::create_dir(&full_dir_path) {
-        if e.kind() != ErrorKind::AlreadyExists {
-            println!("{full_dir_path}: Failed to create dir: {e}");
-            return;
-        }
-    }
-
-    let full_file_path = format!(".git/objects/{obj_dir}/{obj_file}");
-    let mut f = match OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true).open(&full_file_path) {
-        Ok(f) => f,
-        Err(e) => {
-            println!("{full_file_path}: Failed to open file: {e}");
-            return;
-        },
-    };
-    println!("{}", sha1.to_hex());
-
-    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-    if let Err(e) = e.write_all(&blob_vec) {
-        println!("Failed to compress blob contents: {e}");
-        return;
-    }
-
-    let compressed = match e.finish() {
-        Ok(c) => c,
-        Err(e) => {
-            println!("Failed to compress blob contents: {e}");
-            return;
-        }
-    };
-
-    if let Err(e) = f.write_all(&compressed[..]) {
-        println!("Failed to write compressed contents to file: {e}");
-        return;
-    }
 }
 
 fn process_ls_tree(args: Vec<String>) {
@@ -361,6 +374,147 @@ fn process_ls_tree(args: Vec<String>) {
     print!("{tree_contents}");
 }
 
+/*
+fn type_to_str(file_type: FileType) -> &'static str {
+    if file_type.is_dir() {
+        "directory"
+    } else if file_type.is_file() {
+        "file"
+    } else if file_type.is_symlink() {
+        "symlink"
+    } else {
+        "unknown"
+    }
+}
+*/
+
+fn write_file_entry(file_name: &String, full_path: &String, _tabs: &String) -> Option<(String, Vec<u8>)> {
+
+    let Some(mut blob_sha) = write_blob(&full_path) else {
+        return None;
+    };
+
+    let mode = match is_executable(&full_path) {
+        true => "100755",
+        false => "100644",
+    };
+
+    let mut buf = Vec::<u8>::new();
+    buf.append(&mut Vec::from(String::from(mode)));
+    buf.push(b' ');
+    buf.append(&mut Vec::from(file_name.clone()));
+    buf.push(b'\0');
+    buf.append(&mut blob_sha.to_bytes());
+
+    /*
+    eprintln!("{tabs}{mode} {} {}", 
+        file_path.file_name().unwrap().to_string_lossy().into_owned(),
+        blob_sha.to_hex(),
+        );
+    */
+
+    Some((blob_sha.to_hex(), buf))
+}
+
+fn is_file_or_dir(entry: &DirEntry) -> bool {
+     let Ok(t) = entry.file_type() else {
+         return false;
+     };
+     if t.is_dir() || t.is_file() {
+         true
+     } else {
+         false
+     }
+}
+
+fn not_git_dir(name_path_ftype: &(String, String, FileType)) -> bool {
+    let (name, _path, ftype) = name_path_ftype;
+    if ftype.is_dir() && name == ".git" {
+        false
+    } else {
+        true
+    }
+
+}
+
+fn get_name_path_type(entry: &DirEntry) -> (String, String, FileType) {
+    let file_name = entry.path().file_name().unwrap().to_string_lossy().into_owned();
+    let full_path = entry.path().to_string_lossy().into_owned();
+    let file_type = entry.file_type().unwrap();
+    (file_name, full_path, file_type)
+}
+
+/* Look to use OsString, Path etc instead of String as input */
+fn process_write_tree(file_name: &String, full_path: &String, depth: usize) -> Option<(String, Vec<u8>)> {
+    let mut tabs = String::new();
+    (0..depth).for_each(|_| tabs.push('\t'));
+
+    let dir_entries = match fs::read_dir(&full_path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            println!("Failed to read dir: {e}");
+            return None;
+        }
+    };
+
+    let mut entries 
+        = dir_entries
+        .filter(|res| res.is_ok())
+        .flatten()
+        .filter(is_file_or_dir)
+        .map(|entry| get_name_path_type(&entry))
+        .filter(not_git_dir)
+        .collect::<Vec::<(String, String, FileType)>>();
+
+    /* Entries in the tree object need to be sorted alphabetically */
+    entries.sort_by(|name_path_a, name_path_b| name_path_a.0.cmp(&name_path_b.0));
+
+    let buffers = entries.iter()
+        .filter_map(|(name, path, ftype)| {
+            if ftype.is_file() {
+                write_file_entry(name, path, &tabs)
+            } else {
+                process_write_tree(name, path, depth+1)
+            }
+        })
+        .map(|(_sha, buf)| buf)
+        .fold(Vec::<Vec::<u8>>::new(), |mut a, c| {
+            a.push(c);
+            a
+        });
+
+    let mut body = buffers
+                .into_iter()
+                .flatten()
+                .collect::<Vec<u8>>();
+    let total_len = body.len();
+
+    let mut header = Vec::<u8>::new();
+    header.append(&mut Vec::from(String::from("tree ")));
+    header.append(&mut Vec::from(format!("{total_len}\0")));
+    header.append(&mut body);
+
+    let Some(mut tree_sha) = write_git_obj(&header) else {
+        return None;
+    };
+
+    let mut buf = Vec::<u8>::new();
+    buf.append(&mut Vec::from(String::from("40000")));
+    buf.push(b' ');
+    buf.append(&mut Vec::from(
+            file_name.clone()
+            ));
+    buf.push(b'\0');
+    buf.append(&mut tree_sha.to_bytes());
+
+    eprintln!("{tabs}040000 {} {}", 
+        file_name,
+        tree_sha.to_hex(),
+        );
+
+    Some((tree_sha.to_hex(), buf))
+}
+
 fn main() {
 
      let args: Vec<String> = env::args().collect();
@@ -374,6 +528,41 @@ fn main() {
          "cat-file" => process_cat_file(args),
          "hash-object" => process_hash_object(args),
          "ls-tree" => process_ls_tree(args),
+         "write-tree" => {
+
+             /*
+            let mut cmd = Command::new("find");
+            cmd.arg("./");
+            let output = match cmd.output() {
+                Ok(o) => o,
+                Err(e) => {
+                    println!("Failed to run find: {e}");
+                    return;
+                },
+            };
+            let output_str = String::from_utf8(output.stdout).unwrap();
+            eprintln!("{}", output_str);
+             */
+
+             if let Err(e) = fs::create_dir_all(".git/objects") {
+                 println!("Failed to create .git/objects directory: {e}");
+                 return;
+             }
+             
+            let cur_dir = match env::current_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("Failed to get current directory: {e}");
+                    return;
+                }
+            };
+            let file_name = cur_dir.file_name().unwrap().to_string_lossy().into_owned();
+            let full_path = cur_dir.to_string_lossy().into_owned();
+            let Some((sha_hex, _)) = process_write_tree(&file_name, &full_path, 1) else {
+                return;
+            };
+            println!("{sha_hex}");
+         },
          _ => { println!("unknown command: {}", cmd)},
      }
 }
