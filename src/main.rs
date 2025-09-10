@@ -21,6 +21,8 @@ use is_executable::is_executable;
 
 use std::process::{ExitCode, Command, Child};
 
+use std::time::SystemTime;
+
 fn process_init() {
     if let Err(e) = fs::create_dir(".git") {
         println!("Failed to create .git directory: {e}");
@@ -202,6 +204,7 @@ fn read_git_tree_contents (mut full_contents: Vec<u8>, mut cur_pos: usize, obj_s
     Some(tree_contents)
 }
 
+/* TODO: Also cat tree objects using ls-tree code */
 fn process_cat_file(args: Vec<String>) {
     let Some(switch) = args.get(2) else {
         println!("Didn't get sub-command for cat-file cmd");
@@ -374,20 +377,6 @@ fn process_ls_tree(args: Vec<String>) {
     print!("{tree_contents}");
 }
 
-/*
-fn type_to_str(file_type: FileType) -> &'static str {
-    if file_type.is_dir() {
-        "directory"
-    } else if file_type.is_file() {
-        "file"
-    } else if file_type.is_symlink() {
-        "symlink"
-    } else {
-        "unknown"
-    }
-}
-*/
-
 fn write_file_entry(file_name: &String, full_path: &String, _tabs: &String) -> Option<(String, Vec<u8>)> {
 
     let Some(mut blob_sha) = write_blob(&full_path) else {
@@ -515,6 +504,98 @@ fn process_write_tree(file_name: &String, full_path: &String, depth: usize) -> O
     Some((tree_sha.to_hex(), buf))
 }
 
+fn process_commit_tree(args: Vec<String>) {
+    if args.len() < 4 {
+        println!("Too few arguments!");
+        return;
+    }
+
+    /* 0 = program-name, 1 = commit-tree */
+    let mut arg_idx = 2;
+    let tree_sha = args.get(arg_idx).unwrap().clone(); arg_idx += 1;
+    let mut _tree_sha_bin = match hex::decode(&tree_sha) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{tree_sha} is not a valid hex string: {e}");
+            return;
+        }
+    };
+
+
+    let mut switch = args.get(arg_idx).unwrap(); arg_idx += 1;
+    let mut parent_commits = Vec::<String>::new();
+    if switch == "-p" {
+        let parent_commit = args.get(arg_idx).unwrap(); arg_idx += 1;
+        let _parent_commit_bin = match hex::decode(parent_commit) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("{parent_commit} is not a valid hex string: {e}");
+                return;
+            }
+        };
+        parent_commits.push(parent_commit.clone());
+        if args.len() < 6 {
+            println!("Too few arguments!!");
+            return;
+        }
+        switch = args.get(arg_idx).unwrap(); arg_idx += 1;
+    }
+
+    let commit_msg;
+    if switch == "-m" {
+        commit_msg = args.get(arg_idx).unwrap().clone(); //arg_idx += 1;
+    } else {
+        commit_msg = String::new();
+    }
+
+    if commit_msg.is_empty() {
+        println!("Commit msg not provided.");
+        return;
+    }
+    //eprintln!("commit-tree {tree_sha} -p {:?} -m {}", parent_commits, commit_msg);
+
+
+    let mut body = Vec::<u8>::new();
+    body.append(&mut Vec::from(String::from("tree ")));
+    body.append(&mut Vec::from(format!("{tree_sha}\n")));
+    
+    while let Some(c) = parent_commits.pop() {
+        body.append(&mut Vec::from(format!("parent {c}\n")));
+    }
+
+    /* author */
+    let n = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("Failed to fetch system time: {e}");
+            return;
+        }
+    };
+    let author = format!("author Gautham <gautham@abc.com> {} +0530\n", n.as_secs());
+    body.append(&mut Vec::from(author));
+
+    /* committer */
+    let committer = format!("committer Gautham <gautham@abc.com> {} +0530\n", n.as_secs());
+    body.append(&mut Vec::from(committer));
+
+    /* Empty line */
+    body.push(b'\n');
+
+    body.append(&mut Vec::from(format!("{commit_msg}\n")));
+    let total_len = body.len();
+
+    let mut header = Vec::<u8>::new();
+    header.append(&mut Vec::from(String::from("commit ")));
+    header.append(&mut Vec::from(format!("{total_len}\0")));
+    header.append(&mut body);
+
+    let Some(mut commit_sha) = write_git_obj(&header) else {
+        return;
+    };
+
+    println!("{}", commit_sha.to_hex());
+}
+
 fn main() {
 
      let args: Vec<String> = env::args().collect();
@@ -563,6 +644,7 @@ fn main() {
             };
             println!("{sha_hex}");
          },
+         "commit-tree" => process_commit_tree(args),
          _ => { println!("unknown command: {}", cmd)},
      }
 }
