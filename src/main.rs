@@ -22,6 +22,85 @@ use is_executable::is_executable;
 use std::process::{ExitCode, Command, Child};
 
 use std::time::SystemTime;
+use chrono::Local;
+
+use clap::{Parser, Subcommand, Args};
+use clap::error::ErrorKind::*;
+
+#[derive(Parser)]
+#[command(name = "MyGit")]
+#[command(version = "1.0")]
+#[command(about = "--------------------------------\n\
+                   An impl of Git plumbing commands\n\
+                   --------------------------------", long_about = None)]
+#[command(arg_required_else_help = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    ///Initialize the git repository
+    Init,
+
+    ///Print a git object to stdout
+    CatFile(CatFileArgs),
+
+    ///Write a git object to .git/objects directory
+    HashObject(HashObjectArgs),
+
+    ///Print a git tree to stdout
+    LsTree(LsTreeArgs),
+
+    ///Write a git tree to .git/objects directory
+    WriteTree,
+
+    ///Create a commit 
+    CommitTree(CommitTreeArgs),
+}
+
+#[derive(Args)]
+#[derive(Debug)]
+struct CatFileArgs {
+    #[arg(short='p', long=None)]
+   #[arg(value_name = "object")]
+   ///SHA digest of the object
+   pretty_print: String, 
+}
+
+#[derive(Args)]
+#[derive(Debug)]
+struct HashObjectArgs {
+    #[arg(short = 'w', long = None)]
+    ///Write the object to .git/objects directory
+    write: bool,
+    ///File to write 
+    file_name: String,
+}
+
+#[derive(Args)]
+#[derive(Debug)]
+struct LsTreeArgs {
+    #[arg(short = None, long)]
+    ///Print only the file or directory names
+    name_only: bool,
+    ///SHA digest of the tree
+    tree_sha: String,
+}
+
+#[derive(Args)]
+#[derive(Debug)]
+struct CommitTreeArgs {
+    ///SHA digest of the commit tree
+    tree_sha: String,
+    #[arg(short = 'p', long = None)]
+    ///Parents of the commit tree
+    parents: Option<Vec<String>>,
+    #[arg(short = 'm', long = None)]
+    ///Commit message
+    message: String,
+}
 
 fn process_init() {
     if let Err(e) = fs::create_dir(".git") {
@@ -204,38 +283,32 @@ fn read_git_tree_contents (mut full_contents: Vec<u8>, mut cur_pos: usize, obj_s
     Some(tree_contents)
 }
 
-/* TODO: Also cat tree objects using ls-tree code */
-fn process_cat_file(args: Vec<String>) {
-    let Some(switch) = args.get(2) else {
-        println!("Didn't get sub-command for cat-file cmd");
-        return;
-    };
-    if switch != "-p" {
-        println!("Didn't get -p sub-command for cat-file cmd");
-        return;
-    }
-
-    let Some(blob_sha) = args.get(3) else {
-        println!("Didn't get blob SHA for cat-file -p cmd");
-        return;
-    };
+fn process_cat_file(blob_sha: &String) {
 
     let mut full_contents = Vec::<u8>::new();
     let Some((cur_pos, obj_type, obj_size)) = read_git_obj_header
-                                                (blob_sha, &mut full_contents) else {
+                                                (&blob_sha, &mut full_contents) else {
         return;
     };
 
-    if obj_type != "blob" {
-        println!("Not a blob, it's a {obj_type}. Returning.");
-        return;
-    }
-    let Some(blob_contents) = read_git_blob_contents
-                                (full_contents, cur_pos, obj_size) else {
+    let opt_contents = match obj_type.as_str() {
+        "blob" => read_git_blob_contents
+                                (full_contents, cur_pos, obj_size),
+        "tree" => read_git_tree_contents
+                                (full_contents, cur_pos, obj_size, false),
+        "commit" => read_git_blob_contents
+                                (full_contents, cur_pos, obj_size),  
+        _ => {
+            println!("Not a blob, tree, or commit. It's a {obj_type}. Returning.");
+            return;
+        }
+    };
+
+    let Some(contents) = opt_contents else {
         return;
     };
 
-    print!("{}", blob_contents);
+    print!("{}", contents);
 }
 
 fn write_git_obj(obj_vec: &Vec<u8>) -> Option<Sha1> {
@@ -314,20 +387,7 @@ fn write_blob(file_name: &str) -> Option<Sha1> {
     write_git_obj(&blob_vec)
 }
 
-fn process_hash_object(args: Vec<String>) {
-    let Some(switch) = args.get(2) else {
-        println!("Didn't get sub-command for cat-file cmd");
-        return;
-    };
-    if switch != "-w" {
-        println!("Didn't get -p sub-command for cat-file cmd");
-        return;
-    }
-
-    let Some(file_name) = args.get(3) else {
-        println!("Didn't get blob SHA for cat-file -p cmd");
-        return;
-    };
+fn process_hash_object(_write_it: bool, file_name: &String) {
 
     let Some(mut blob_sha) = write_blob(file_name) else {
         return;
@@ -336,26 +396,7 @@ fn process_hash_object(args: Vec<String>) {
 
 }
 
-fn process_ls_tree(args: Vec<String>) {
-
-    let Some(arg_two) = args.get(2) else {
-        println!("Insufficient arguments. Need at least 1 argument for ls-tree");
-        return;
-    };
-
-    let name_only;  
-    let tree_sha;
-    if arg_two == "--name-only" {
-        name_only = true;
-        let Some(sha) = args.get(3) else {
-            println!("Didn't get tree SHA for ls-tree --name-only cmd");
-            return;
-        };
-        tree_sha = sha;
-    } else {
-        name_only = false;
-        tree_sha = arg_two;
-    }
+fn process_ls_tree(name_only: bool, tree_sha: &String) {
 
     //read_git_tree_obj(&tree_sha);
 
@@ -504,54 +545,18 @@ fn process_write_tree(file_name: &String, full_path: &String, depth: usize) -> O
     Some((tree_sha.to_hex(), buf))
 }
 
-fn process_commit_tree(args: Vec<String>) {
-    if args.len() < 4 {
-        println!("Too few arguments!");
-        return;
-    }
-
-    /* 0 = program-name, 1 = commit-tree */
-    let mut arg_idx = 2;
-    let tree_sha = args.get(arg_idx).unwrap().clone(); arg_idx += 1;
-    let mut _tree_sha_bin = match hex::decode(&tree_sha) {
-        Ok(b) => b,
-        Err(e) => {
-            println!("{tree_sha} is not a valid hex string: {e}");
-            return;
-        }
-    };
-
-
-    let mut switch = args.get(arg_idx).unwrap(); arg_idx += 1;
-    let mut parent_commits = Vec::<String>::new();
-    if switch == "-p" {
-        let parent_commit = args.get(arg_idx).unwrap(); arg_idx += 1;
-        let _parent_commit_bin = match hex::decode(parent_commit) {
-            Ok(b) => b,
-            Err(e) => {
-                println!("{parent_commit} is not a valid hex string: {e}");
-                return;
+fn process_commit_tree(tree_sha: &String, opt_parent_commits: &Option<Vec<String>>, commit_msg: &String) {
+     if let Some(parent_commits) =  opt_parent_commits {
+            for commit in parent_commits {
+                let _commit_bin = match hex::decode(commit) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        println!("{commit} is not a valid hex string: {e}");
+                        return;
+                    }
+                };
             }
-        };
-        parent_commits.push(parent_commit.clone());
-        if args.len() < 6 {
-            println!("Too few arguments!!");
-            return;
-        }
-        switch = args.get(arg_idx).unwrap(); arg_idx += 1;
-    }
-
-    let commit_msg;
-    if switch == "-m" {
-        commit_msg = args.get(arg_idx).unwrap().clone(); //arg_idx += 1;
-    } else {
-        commit_msg = String::new();
-    }
-
-    if commit_msg.is_empty() {
-        println!("Commit msg not provided.");
-        return;
-    }
+     };
     //eprintln!("commit-tree {tree_sha} -p {:?} -m {}", parent_commits, commit_msg);
 
 
@@ -559,9 +564,11 @@ fn process_commit_tree(args: Vec<String>) {
     body.append(&mut Vec::from(String::from("tree ")));
     body.append(&mut Vec::from(format!("{tree_sha}\n")));
     
-    while let Some(c) = parent_commits.pop() {
-        body.append(&mut Vec::from(format!("parent {c}\n")));
-    }
+    if let Some(parent_commits) = opt_parent_commits {
+        for commit in parent_commits {
+            body.append(&mut Vec::from(format!("parent {commit}\n")));
+        }
+    };
 
     /* author */
     let n = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
@@ -571,11 +578,13 @@ fn process_commit_tree(args: Vec<String>) {
             return;
         }
     };
-    let author = format!("author Gautham <gautham@abc.com> {} +0530\n", n.as_secs());
+    let author = format!("author Gautham <gautham@abc.com> {} {}\n", 
+        n.as_secs(), Local::now().offset());
     body.append(&mut Vec::from(author));
 
     /* committer */
-    let committer = format!("committer Gautham <gautham@abc.com> {} +0530\n", n.as_secs());
+    let committer = format!("committer Gautham <gautham@abc.com> {} {}\n", 
+        n.as_secs(), Local::now().offset());
     body.append(&mut Vec::from(committer));
 
     /* Empty line */
@@ -597,34 +606,28 @@ fn process_commit_tree(args: Vec<String>) {
 }
 
 fn main() {
-
-     let args: Vec<String> = env::args().collect();
-     let Some(cmd) = args.get(1) else {
-         return;
-     };
-     let cmd = cmd.clone();
-
-     match cmd.as_str() {
-         "init" => process_init(),
-         "cat-file" => process_cat_file(args),
-         "hash-object" => process_hash_object(args),
-         "ls-tree" => process_ls_tree(args),
-         "write-tree" => {
-
-             /*
-            let mut cmd = Command::new("find");
-            cmd.arg("./");
-            let output = match cmd.output() {
-                Ok(o) => o,
-                Err(e) => {
-                    println!("Failed to run find: {e}");
-                    return;
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            match e.kind() {
+                DisplayHelp => {
+                    print!("{e}");
                 },
-            };
-            let output_str = String::from_utf8(output.stdout).unwrap();
-            eprintln!("{}", output_str);
-             */
+                _ => {
+                    println!("Failed to parse arguments.\n\n{e}");
+                },
 
+            }
+            return;
+        }
+    };
+
+    match &cli.command {
+        Commands::Init => process_init(), 
+        Commands::CatFile(cargs) => process_cat_file(&cargs.pretty_print),
+        Commands::HashObject(hargs) => process_hash_object(hargs.write, &hargs.file_name),
+        Commands::LsTree(largs) => process_ls_tree(largs.name_only, &largs.tree_sha),
+        Commands::WriteTree =>{
              if let Err(e) = fs::create_dir_all(".git/objects") {
                  println!("Failed to create .git/objects directory: {e}");
                  return;
@@ -643,8 +646,7 @@ fn main() {
                 return;
             };
             println!("{sha_hex}");
-         },
-         "commit-tree" => process_commit_tree(args),
-         _ => { println!("unknown command: {}", cmd)},
-     }
+        }, 
+        Commands::CommitTree(cargs) => process_commit_tree(&cargs.tree_sha, &cargs.parents, &cargs.message), 
+    }
 }
